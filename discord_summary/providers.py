@@ -51,17 +51,19 @@ CHANNEL_TYPES = {
     discord.ChannelType.public_thread,
     discord.ChannelType.private_thread,
 }
+CHANNEL_TYPE_IDS = {kind.value for kind in CHANNEL_TYPES}
 
 
 async def list_channels(token, guild_id):
     async with discord_session(token) as client:
         guild = await client.fetch_guild(int(guild_id), with_counts=False)
-        channels = await guild.fetch_channels()
+        # The library's bulk converter raises if Discord returns any unrecognized channel type.
+        channels = await client.http.get_all_guild_channels(guild.id)
         return {
             "guild": guild.name,
             "channels": sorted(
-                ({"id": str(channel.id), "name": channel.name}
-                 for channel in channels if channel.type in CHANNEL_TYPES),
+                ({"id": str(channel["id"]), "name": channel["name"]}
+                 for channel in channels if channel["type"] in CHANNEL_TYPE_IDS),
                 key=lambda channel: channel["name"].casefold(),
             ),
         }

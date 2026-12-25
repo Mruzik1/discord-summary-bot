@@ -5,14 +5,14 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import discord
 from aiohttp.test_utils import TestClient, TestServer
 
 from discord_summary.config import Config, DEFAULTS, day_window
 from discord_summary.jobs import Jobs
-from discord_summary.providers import QuotaPause, collect_messages
+from discord_summary.providers import QuotaPause, collect_messages, list_channels
 from discord_summary.server import create_app
 from discord_summary.summarize import CHUNK_BYTES, EXTRACT, Summarizer, batch_rows, compact, transcript
 
@@ -51,6 +51,28 @@ class WorkflowTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(end - start, timedelta(hours=25))
         day, _, end = day_window(None, "Europe/Bratislava", now)
         self.assertEqual((day, end), ("2026-12-25", now))
+
+    async def test_channel_discovery_skips_unknown_discord_types(self):
+        guild = SimpleNamespace(id=int(GUILD), name="Test server")
+        http = SimpleNamespace(get_all_guild_channels=AsyncMock(return_value=[
+            {"id": "1", "name": "zeta", "type": 0},
+            {"id": "2", "name": "unknown", "type": 20},
+            {"id": "3", "name": "alpha", "type": 5},
+            {"id": "4", "name": "category", "type": 4},
+        ]))
+        client = SimpleNamespace(fetch_guild=AsyncMock(return_value=guild), http=http)
+
+        @asynccontextmanager
+        async def login(_):
+            yield client
+
+        with patch("discord_summary.providers.discord_session", login):
+            results = await list_channels("test", GUILD)
+        http.get_all_guild_channels.assert_awaited_once_with(int(GUILD))
+        self.assertEqual(results, {
+            "guild": "Test server",
+            "channels": [{"id": "3", "name": "alpha"}, {"id": "1", "name": "zeta"}],
+        })
 
     async def test_history_has_no_message_limit_and_preserves_cutoff_and_nickname(self):
         start = datetime(2026, 12, 24, 0, tzinfo=UTC)
