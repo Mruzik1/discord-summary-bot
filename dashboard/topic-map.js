@@ -11,9 +11,13 @@ function disconnectTopicMaps(container) {
   for (const graph of container.querySelectorAll('.topic-graph')) topicObserver.unobserve(graph);
 }
 
-function topicSource(reference, position) {
+function topicSource(reference, position, timezone) {
   if (!/^https:\/\/discord\.com\/channels\/\d+\/\d+\/\d+$/.test(reference.url)) return null;
-  const source = link(`[${position + 1}] ${reference.author}`, reference.url);
+  const stamp = new Date(reference.created_at);
+  const time = timezone && Number.isFinite(stamp.getTime()) ? stamp.toLocaleTimeString(undefined, {
+    timeZone: timezone, hour: '2-digit', minute: '2-digit',
+  }) : '';
+  const source = link(time ? `${reference.author} · ${time}` : `[${position + 1}] ${reference.author}`, reference.url);
   source.target = '_blank';
   source.rel = 'noopener noreferrer';
   return source;
@@ -149,7 +153,7 @@ function createTopicMap(summary) {
       });
       controls.append(clear);
     }
-    renderTopicDetails(detail, selected, topics, selectTopic);
+    renderTopicDetails(detail, selected, topics, selectTopic, summary.timezone);
     (topicNodes.get(focusKey) || peopleNodes.get(focusKey))?.focus({ preventScroll: true });
 
     function movePage(index) {
@@ -172,7 +176,7 @@ function createTopicMap(summary) {
   return component;
 }
 
-function renderTopicDetails(container, topic, topics, selectTopic) {
+function renderTopicDetails(container, topic, topics, selectTopic, timezone) {
   const title = node('h3', topic.title);
   const facts = node('div', undefined, 'topic-facts');
   for (const [field, label] of [['decisions', 'Decisions'], ['next_steps', 'Next steps'], ['open_questions', 'Open questions']]) {
@@ -180,13 +184,13 @@ function renderTopicDetails(container, topic, topics, selectTopic) {
     const block = node('section');
     const items = node('ul');
     items.append(...topic[field].map(item => node('li', item)));
-    block.append(node('h4', label), items);
+    block.append(node('h4', topic.labels?.[field] || label), items);
     facts.append(block);
   }
   const people = node('div', undefined, 'topic-people');
   people.append(...topic.participants.map(person => node('span', person.display_name)));
   const sources = node('div', undefined, 'references topic-sources');
-  sources.append(...topic.references.map(topicSource).filter(Boolean));
+  sources.append(...topic.references.map((reference, position) => topicSource(reference, position, timezone)).filter(Boolean));
   const related = topics.filter(item => item !== topic).map(item => {
     const shared = item.participants.filter(person => topic.people.has(person.id)).length;
     const source = item.references.some(ref => topic.sources.has(ref.id) || topic.sources.has(ref.reply_to)) ||
@@ -196,8 +200,8 @@ function renderTopicDetails(container, topic, topics, selectTopic) {
     .sort((first, second) => Number(second.source) - Number(first.source) || second.shared - first.shared);
 
   container.replaceChildren(title, node('p', topic.summary, 'topic-narrative'), facts);
-  if (people.childNodes.length) container.append(node('h4', 'Participants'), people);
-  if (sources.childNodes.length) container.append(node('h4', 'Message references'), sources);
+  if (people.childNodes.length) container.append(node('h4', topic.labels?.participants || 'Participants'), people);
+  if (sources.childNodes.length) container.append(node('h4', topic.labels?.references || 'Message references'), sources);
   if (related.length) {
     const ties = node('div', undefined, 'topic-ties');
     for (const { item, shared, source } of related) {

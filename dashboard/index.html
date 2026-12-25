@@ -7,6 +7,7 @@
   <link rel="stylesheet" href="/dashboard.css">
   <script defer src="/topic-map.js"></script>
   <script defer src="/outbox.js"></script>
+  <script defer src="/history.js"></script>
   <script defer src="/dashboard.js"></script>
 </head>
 <body>
@@ -35,6 +36,14 @@
           <input type="date" id="run-date">
           <button class="primary" type="submit" id="start-run">Run digest <span aria-hidden="true">↗</span></button>
         </form>
+      </div>
+      <div id="run-navigation" class="run-navigation" hidden>
+        <div>
+          <label for="overview-run">Viewing run</label>
+          <select id="overview-run"></select>
+        </div>
+        <a id="source-run-link" hidden>Open source run</a>
+        <a id="view-history" href="#history">Find this run in History</a>
       </div>
       <div id="run-status" class="run-status" role="status" hidden>
         <div><strong id="run-state"></strong><p id="run-progress"></p></div>
@@ -69,14 +78,26 @@
     </section>
 
     <section id="history" class="page" hidden>
-      <div class="page-heading"><div><h1>Run history</h1><p>Open a run to see its messages, participants, and topics.</p></div></div>
-      <div class="card table-card">
-        <table>
-          <thead><tr><th scope="col">Digest date</th><th scope="col">Started</th><th scope="col">Status</th><th scope="col"><span class="sr-only">Open</span></th></tr></thead>
-          <tbody id="history-rows"></tbody>
-        </table>
-        <p id="history-empty" class="empty">Run a digest to start your history.</p>
+      <div class="page-heading">
+        <div><h1>Run history</h1><p>Browse saved runs by digest date and open any channel in Overview.</p></div>
+        <a id="latest-overview" class="secondary" href="#overview" hidden>Latest overview</a>
       </div>
+      <div class="history-filters">
+        <label>Filter by channel or date <input id="history-search" type="search" placeholder="Channel name or YYYY-MM-DD"></label>
+        <label>Run status
+          <select id="history-status">
+            <option value="">All statuses</option>
+            <option value="complete">Complete</option>
+            <option value="partial">Partially complete</option>
+            <option value="running">In progress</option>
+            <option value="paused">Paused</option>
+            <option value="failed">Failed</option>
+          </select>
+        </label>
+        <p id="history-count" aria-live="polite"></p>
+      </div>
+      <div id="history-runs"></div>
+      <p id="history-empty" class="card empty">Run a digest to start your history.</p>
     </section>
 
     <section id="discord" class="page" hidden>
@@ -101,6 +122,7 @@
               <select id="digest-run"></select>
               <label for="digest-channel">Digest channel</label>
               <select id="digest-channel"></select>
+              <label class="image-control"><input id="include-activity-image" type="checkbox"> Attach a channel activity chart to the first message</label>
             </div>
             <div class="form-actions"><button type="submit" class="secondary" id="preview-message">Preview message</button></div>
           </form>
@@ -111,7 +133,15 @@
               <label for="preview-part">Part to review and send</label>
               <select id="preview-part"></select>
             </div>
-            <pre id="preview-content"></pre>
+            <div id="preview-content" class="discord-preview"></div>
+            <figure id="preview-image" class="preview-image" hidden>
+              <img id="preview-image-file" alt="">
+              <figcaption>Discord attachment · PNG</figcaption>
+            </figure>
+            <details id="preview-markdown" class="preview-markdown" hidden>
+              <summary>Show Discord Markdown</summary>
+              <pre id="preview-raw"></pre>
+            </details>
             <div class="form-actions">
               <button type="button" class="primary" id="send-message">Send this message</button>
               <span id="send-receipt" role="status"></span>

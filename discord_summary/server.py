@@ -100,6 +100,12 @@ def create_app(config):
     async def preview(request):
         return web.json_response(outbox.preview(await json_object(request)))
 
+    async def preview_image(request):
+        image = outbox.preview_image(request.match_info["preview_id"])
+        if image is None:
+            raise web.HTTPNotFound()
+        return web.Response(body=image, content_type="image/png")
+
     async def send(request):
         return web.json_response(await outbox.send(await json_object(request)), status=201)
 
@@ -118,7 +124,7 @@ def create_app(config):
 
     app.add_routes([
         web.get("/", index),
-        web.get("/{file:dashboard\\.js|dashboard\\.css|topic-map\\.js|outbox\\.js}", assets),
+        web.get("/{file:dashboard\\.js|dashboard\\.css|topic-map\\.js|outbox\\.js|history\\.js}", assets),
         web.get("/api/state", state),
         web.put("/api/settings", settings),
         web.post("/api/check", credentials),
@@ -130,6 +136,7 @@ def create_app(config):
         web.post("/api/runs/{run_id}/regenerate", regenerate),
         web.get("/api/runs/{run_id}/{channel_id}/{kind}.json", download),
         web.post("/api/discord/preview", preview),
+        web.get("/api/discord/preview/{preview_id}/activity.png", preview_image),
         web.post("/api/discord/send", send),
     ])
     return app

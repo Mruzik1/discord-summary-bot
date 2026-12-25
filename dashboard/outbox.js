@@ -120,7 +120,16 @@ function showPreviewPart() {
   const index = Number($('preview-part').value);
   const content = draftPreview.parts[index];
   if (content === undefined) return;
-  $('preview-content').textContent = content;
+  const digest = draftPreview.kind === 'digest';
+  renderDiscordPreview($('preview-content'), content, digest);
+  $('preview-raw').textContent = content;
+  $('preview-markdown').hidden = !digest;
+  const chart = index === 0 ? draftPreview.image : null;
+  $('preview-image').hidden = !chart;
+  if (chart) {
+    $('preview-image-file').src = chart;
+    $('preview-image-file').alt = draftPreview.image_label || 'Channel activity chart';
+  } else $('preview-image-file').removeAttribute('src');
   $('preview-size').textContent = `${number.format(content.length)} / 2,000 characters`;
   $('send-receipt').replaceChildren();
   const receipt = sentParts.get(index);
@@ -134,6 +143,51 @@ function showPreviewPart() {
   updateSendButton();
 }
 
+function renderDiscordPreview(container, text, digest) {
+  container.replaceChildren();
+  if (!digest) {
+    container.append(node('div', text, 'plain-preview'));
+    return;
+  }
+  let list;
+  for (const line of text.split('\n')) {
+    if (line.startsWith('- ')) {
+      if (!list) {
+        list = node('ul');
+        container.append(list);
+      }
+      const item = node('li');
+      renderDiscordInline(item, line.slice(2));
+      list.append(item);
+      continue;
+    }
+    list = undefined;
+    if (!line) continue;
+    const heading = /^(###+|##|-#) (.+)$/.exec(line);
+    const style = heading ? ({ '##': 'h3', '###': 'h4', '-#': 'small' })[heading[1]] : null;
+    const block = node(style || 'p');
+    renderDiscordInline(block, style ? heading[2] : line);
+    container.append(block);
+  }
+}
+
+function renderDiscordInline(container, text) {
+  const syntax = /(?<!\\)\[((?:\\.|[^\[\]\\])+)\]\((https:\/\/discord\.com\/channels\/\d+\/\d+\/\d+)\)|(?<!\\)\*\*((?:\\.|[^*\\])+?)\*\*/g;
+  const unescape = value => value.replace(/\\([\\*_~`|\[\]<>])/g, '$1');
+  let offset = 0;
+  for (const item of text.matchAll(syntax)) {
+    container.append(document.createTextNode(unescape(text.slice(offset, item.index))));
+    if (item[2]) {
+      const reference = link(unescape(item[1]), item[2]);
+      reference.target = '_blank';
+      reference.rel = 'noopener noreferrer';
+      container.append(reference);
+    } else container.append(node('strong', unescape(item[3])));
+    offset = item.index + item[0].length;
+  }
+  container.append(document.createTextNode(unescape(text.slice(offset))));
+}
+
 function initOutbox() {
   $('destination').addEventListener('change', invalidatePreview);
   $('compose-kind').addEventListener('change', changeComposeKind);
@@ -143,6 +197,7 @@ function initOutbox() {
     loadDigestChannels($('digest-run').value);
   });
   $('digest-channel').addEventListener('change', invalidatePreview);
+  $('include-activity-image').addEventListener('change', invalidatePreview);
   $('preview-part').addEventListener('change', showPreviewPart);
   $('compose-form').addEventListener('submit', event => {
     event.preventDefault();
@@ -153,6 +208,7 @@ function initOutbox() {
       else {
         value.run_id = draftRun?.id;
         value.channel_id = $('digest-channel').value;
+        value.activity_image = $('include-activity-image').checked;
       }
       const version = draftRevision;
       const preview = await api('/api/discord/preview', 'POST', value);
@@ -160,6 +216,7 @@ function initOutbox() {
       draftPreview = preview;
       sentParts.clear();
       $('message-preview').hidden = false;
+      $('preview-markdown').open = false;
       $('preview-part-row').hidden = preview.parts.length < 2;
       const destination = $('destination').selectedOptions[0]?.textContent || preview.destination;
       $('preview-title').textContent = `Preview for ${destination}`;

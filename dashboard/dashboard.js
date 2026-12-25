@@ -7,6 +7,7 @@ let displayedRun;
 let loading = false;
 let noticeTimer;
 let chartHours;
+let focusedOverviewChannel = '';
 const busyButtons = new WeakSet();
 
 function node(tag, value, className) {
@@ -87,23 +88,15 @@ function renderState() {
   $('start-run').disabled = active || busyButtons.has($('start-run'));
   $('resume-run').disabled = active || busyButtons.has($('resume-run'));
   $('regenerate-run').disabled = active || busyButtons.has($('regenerate-run'));
-  $('history-empty').hidden = history.length > 0;
-  const rows = history.map(run => {
-    const row = node('tr');
-    const opened = node('td');
-    const open = link('View run', `#overview/${run.id}`);
-    open.setAttribute('aria-label', `View run for ${formatDay(run.date)}`);
-    opened.append(open);
-    row.append(
-      node('td', formatDay(run.date)),
-      node('td', new Date(run.started_at).toLocaleString()),
-      node('td', statusLabel(run.status)),
-      opened,
-    );
-    return row;
-  });
-  $('history-rows').replaceChildren(...rows);
-  if (route().page === 'discord') renderOutbox(state);
+  const { page, run } = route();
+  if (page === 'history') renderHistory(history);
+  if (page === 'discord') renderOutbox(state);
+  if (page === 'overview') {
+    populateSelect($('overview-run'), history.map(item => ({ id: item.id, name: historyRunName(item) })), 'Select a saved run');
+    const current = history.find(item => item.id === run) || history[0];
+    if (current) $('overview-run').value = current.id;
+    $('run-navigation').hidden = !current;
+  }
 }
 
 function statusLabel(status) {
@@ -121,6 +114,9 @@ function renderRun(run) {
   const counts = channels.map(channel => channel.stats).filter(Boolean);
   const completed = channels.filter(channel => channel.status === 'complete').length;
   $('run-date-label').textContent = `${formatDay(run.date)} · ${run.settings.timezone}`;
+  $('view-history').href = `#history/${run.id}`;
+  $('source-run-link').hidden = !run.source_run_id;
+  if (run.source_run_id) $('source-run-link').href = `#overview/${run.source_run_id}`;
   $('run-status').hidden = false;
   $('run-state').textContent = statusLabel(run.status);
   $('run-progress').textContent = run.progress;
@@ -143,6 +139,22 @@ function renderRun(run) {
     const open = previous?.id === run.id ? previousPanels.get(channel.id) : index === 0;
     return renderChannel(run, channel, open);
   }));
+  focusOverviewChannel();
+}
+
+function focusOverviewChannel() {
+  const { page, run, channel } = route();
+  if (page !== 'overview' || !displayedRun || (run && run !== displayedRun.id)) return;
+  const panels = [...$('channel-results').querySelectorAll('details.channel')];
+  const target = panels.find(item => item.dataset.channel === channel);
+  panels.forEach(item => item.classList.toggle('channel-focused', item === target));
+  if (target) {
+    target.open = true;
+    if (focusedOverviewChannel !== `${displayedRun.id}/${channel}`) {
+      requestAnimationFrame(() => target.scrollIntoView({ block: 'start' }));
+    }
+  }
+  focusedOverviewChannel = target ? `${displayedRun.id}/${channel}` : '';
 }
 
 function renderChannel(run, channel, open) {
@@ -225,13 +237,15 @@ function route() {
 
 function showPage() {
   const { page } = route();
+  if (page !== 'history') historyFocus = '';
   for (const section of document.querySelectorAll('.page')) section.hidden = section.id !== page;
   for (const item of document.querySelectorAll('nav a')) {
     if (item.dataset.page === page) item.setAttribute('aria-current', 'page');
     else item.removeAttribute('aria-current');
   }
   $('breadcrumb').textContent = page[0].toUpperCase() + page.slice(1);
-  if (page === 'discord' && state) renderOutbox(state);
+  if (state) renderState();
+  focusOverviewChannel();
   drawChart();
 }
 
@@ -360,6 +374,7 @@ $('check-credentials').addEventListener('click', () => action($('check-credentia
 window.addEventListener('hashchange', () => { showPage(); refresh(); });
 new ResizeObserver(drawChart).observe($('chart-wrap'));
 initOutbox();
+initHistory();
 showPage();
 refresh();
 setInterval(refresh, 2000);

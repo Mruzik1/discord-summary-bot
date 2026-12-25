@@ -2,70 +2,21 @@ import re
 import time
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
-from textwrap import wrap
 from uuid import uuid4
 
 import discord
 
+from .activity_image import activity_card
+from .digest import MAX_MESSAGE_SIZE, digest_language, digest_parts, message_size
 from .jobs import BusyError
+from .language import language_labels
 from .providers import ProviderError, discord_session, fetch_channel, post_message
 from .storage import read_json, write_json
 
-MAX_MESSAGE_SIZE = 2000
 SEND_COOLDOWN = 30
 DAILY_SEND_LIMIT = 20
 PREVIEW_TTL = 600
-DISCORD_URL = re.compile(r"https://discord\.com/channels/\d+/\d+/\d+")
 PREVIEW_ID = re.compile(r"[0-9a-f]{32}")
-
-
-def message_size(text):
-    try:
-        return len(text.encode("utf-16-le")) // 2
-    except UnicodeEncodeError:
-        raise ValueError("The message contains an invalid Unicode character.") from None
-
-
-def digest_parts(summary):
-    channel = discord.utils.escape_markdown(summary["channel_name"])
-    header = f"**Discord digest · #{channel} · {summary['date']}**"
-    lines = []
-    for topic in summary["topics"]:
-        title = discord.utils.escape_markdown(topic["title"])
-        lines += [f"**{title}**", topic["summary"]]
-        for key, label in (("decisions", "Decisions"), ("next_steps", "Next steps"),
-                           ("open_questions", "Open questions")):
-            if topic.get(key):
-                lines.extend([f"**{label}**", *(f"• {item}" for item in topic[key])])
-        people = ", ".join(person["display_name"] for person in topic["participants"])
-        if people:
-            lines.append(f"Participants · {people}")
-        references = [ref["url"] for ref in topic["references"] if DISCORD_URL.fullmatch(ref["url"])]
-        if references:
-            lines.append("Sources")
-            lines.extend(f"<{url}>" for url in references)
-        lines.append("")
-    if not lines:
-        lines.append("No substantive topics in the collected messages.")
-
-    budget = MAX_MESSAGE_SIZE - message_size(header) - 30
-    parts = []
-    part = ""
-    for line in lines:
-        line = discord.utils.escape_mentions(line)
-        segments = [line] if message_size(line) <= budget else wrap(line, width=budget // 2, replace_whitespace=False)
-        for segment in segments:
-            if part and message_size(part + "\n" + segment) > budget:
-                parts.append(part.strip())
-                part = ""
-            part = f"{part}\n{segment}" if part else segment
-    if part.strip():
-        parts.append(part.strip())
-    prepared = []
-    for index, part in enumerate(parts, 1):
-        label = f"{header}\nPart {index} of {len(parts)}" if len(parts) > 1 else header
-        prepared.append(f"{label}\n\n{part}")
-    return prepared
 
 
 class Outbox:
@@ -90,9 +41,8 @@ class Outbox:
         settings = self.jobs.settings()
         names = {}
         for item in history:
-            run = self.jobs.get(item["id"])
-            if run["settings"]["guild_id"] == settings["guild_id"]:
-                for channel in run["channels"].values():
+            if item["guild_id"] == settings["guild_id"]:
+                for channel in item["channels"]:
                     if channel.get("name"):
                         names.setdefault(channel["id"], channel["name"])
             if all(channel in names for channel in settings["channel_ids"]):
@@ -121,6 +71,8 @@ class Outbox:
         if destination not in settings["channel_ids"]:
             raise ValueError("Select a destination from your configured Discord channels.")
         kind = value.get("kind")
+        image = None
+        image_label = ""
         if kind == "message":
             text = value.get("text")
             if not isinstance(text, str) or not text.strip() or message_size(text) > MAX_MESSAGE_SIZE:
@@ -136,6 +88,9 @@ class Outbox:
             if not summary:
                 raise ValueError("That channel has no saved digest.")
             parts = digest_parts(summary)
+            if value.get("activity_image") is True:
+                image_label = language_labels(digest_language(summary))["activity"]
+                image = activity_card(summary)
         else:
             raise ValueError("Choose a message or a channel digest.")
         self.expire_previews()
@@ -144,9 +99,17 @@ class Outbox:
         preview_id = uuid4().hex
         self.previews[preview_id] = {
             "at": time.time(), "guild_id": settings["guild_id"], "destination": destination,
-            "kind": kind, "parts": parts, "receipts": {},
+            "kind": kind, "parts": parts, "receipts": {}, "image": image, "image_label": image_label,
         }
-        return {"id": preview_id, "destination": destination, "parts": parts}
+        return {
+            "id": preview_id, "destination": destination, "parts": parts, "kind": kind,
+            "image": f"/api/discord/preview/{preview_id}/activity.png" if image else None,
+            "image_label": image_label,
+        }
+
+    def preview_image(self, preview_id):
+        self.expire_previews()
+        return self.previews.get(preview_id, {}).get("image")
 
     def expire_previews(self):
         threshold = time.time() - PREVIEW_TTL
@@ -204,7 +167,11 @@ class Outbox:
                 attempted = True
                 nonce = sha256(key.encode()).hexdigest()[:24]
                 try:
-                    url = await post_message(client, channel, text, nonce)
+                    url = await post_message(
+                        client, channel, text, nonce, suppress_embeds=preview["kind"] == "digest",
+                        attachment=preview["image"] if part == 0 else None,
+                        attachment_label=preview["image_label"],
+                    )
                 except discord.HTTPException as error:
                     if error.status < 500 and error.status != 429:
                         row["status"] = "failed"

@@ -53,11 +53,23 @@ class Jobs:
         history = []
         for file in (self.data / "runs").glob("*/run.json"):
             run = read_json(file)
+            channels = list(run["channels"].values())
+            captured = [channel["stats"] for channel in channels if channel.get("stats") is not None]
             history.append({
                 key: run[key] for key in ("id", "date", "status", "started_at", "updated_at", "progress")
             } | {
                 "guild_id": run["settings"]["guild_id"],
-                "summaries": sum(channel["status"] == "complete" for channel in run["channels"].values()),
+                "timezone": run["settings"]["timezone"],
+                "source_run_id": run.get("source_run_id"),
+                "summaries": sum(channel["status"] == "complete" for channel in channels),
+                "messages": sum(stats["message_count"] for stats in captured) if captured else None,
+                "participants": len({person["id"] for stats in captured for person in stats["participants"]}) if captured else None,
+                "channels": [
+                    {"id": channel["id"], "name": channel["name"], "status": channel["status"],
+                     "messages": (channel.get("stats") or {}).get("message_count"),
+                     "topics": channel.get("topic_count"), "languages": channel.get("languages", [])}
+                    for channel in channels
+                ],
             })
         return sorted(history, key=lambda run: run["started_at"], reverse=True)
 
@@ -252,21 +264,23 @@ class Jobs:
                     continue
                 channel_id = entry["id"]
                 output = self.channel_file(run["id"], channel_id, "summary")
-                if not output.exists():
+                saved = read_json(output)
+                if saved is None:
                     try:
                         archive = read_json(self.channel_file(run["id"], channel_id, "messages"))
                         result = await summarizer.summarize(
                             archive, lambda text: self.progress(run, f"#{entry['name']} · {text}")
                         )
-                        write_json(output, {
+                        saved = {
                             key: value for key, value in archive.items() if key != "messages"
-                        } | {"model": settings["model"], **result})
+                        } | {"model": settings["model"], **result}
+                        write_json(output, saved)
                     except QuotaPause:
                         raise
                     except ProviderError as error:
                         entry.update(status="error", error=str(error))
                         self.save(run)
                         continue
-                entry.update(status="complete")
+                entry.update(status="complete", topic_count=len(saved["topics"]), languages=saved.get("languages", []))
                 entry.pop("error", None)
                 self.save(run)

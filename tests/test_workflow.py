@@ -3,16 +3,20 @@ import tempfile
 import unittest
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import discord
 from aiohttp.test_utils import TestClient, TestServer
+from PIL import Image
 
+from discord_summary.activity_image import activity_card
 from discord_summary.config import Config, DEFAULTS, day_window
+from discord_summary.digest import digest_parts, message_size
 from discord_summary.jobs import BusyError, Jobs
-from discord_summary.outbox import Outbox, digest_parts, message_size
+from discord_summary.outbox import Outbox
 from discord_summary.providers import QuotaPause, collect_messages, list_channels, post_message
 from discord_summary.server import create_app
 from discord_summary.summarize import CHUNK_BYTES, EXTRACT, Summarizer, batch_rows, compact, transcript
@@ -121,7 +125,7 @@ class WorkflowTest(unittest.IsolatedAsyncioTestCase):
     async def test_long_transcript_retains_content_and_source_links_on_merge(self):
         text = ('🍀"\\\n' * 1700)
         original = [message(1, text), message(2)]
-        rows = list(transcript([{**item, "speaker": 1} for item in original]))
+        rows = list(transcript([{**item, "speaker": "[[person:a]]", "nickname": "Ada"} for item in original]))
         self.assertEqual("".join(row["text"] for row in rows if row["m"] == 1), text)
         self.assertTrue(all(len(compact(batch).encode()) <= CHUNK_BYTES for batch in batch_rows(rows)))
         calls = []
@@ -130,9 +134,9 @@ class WorkflowTest(unittest.IsolatedAsyncioTestCase):
             rows = json.loads(payload)
             calls.append(prompt)
             if prompt == EXTRACT:
-                return [{"title": "Deploy", "summary": "The team agreed on Friday.",
-                         "speakers": [1, 999], "references": [row["m"] for row in rows] + [999]}]
-            return [{"title": "Friday deploy", "summary": "The team picked Friday.",
+                return [{"language": "en", "title": "Deploy", "summary": "The team agreed on Friday.",
+                         "speakers": ["[[person:a]]", 999], "references": [row["m"] for row in rows] + [999]}]
+            return [{"language": "en", "title": "Friday deploy", "summary": "The team picked Friday.",
                      "inputs": [row["id"] for row in rows]}]
 
         groq = SimpleNamespace(complete=complete, settings={"model": DEFAULTS["model"]})
@@ -190,20 +194,38 @@ class WorkflowTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_participant_labels_resolve_to_one_name_across_all_fields(self):
         original = [message(1), message(2)]
-        original[1]["author"] = {"id": CHANNEL, "display_name": "Lin", "nickname": "Lin"}
+        original[1]["author"] = {"id": CHANNEL, "display_name": "Lin Global", "nickname": "Lina"}
         groq = SimpleNamespace(settings={"model": DEFAULTS["model"]}, complete=AsyncMock(return_value=[{
-            "title": "Deploy 23", "summary": "[[P1]] reviewed it and user #2 agreed. Speaker 99 chimed in.",
-            "decisions": ["Participant 2 agreed."], "next_steps": ["[[P1]] will run the test at 14:00."],
+            "language": "sk", "title": "Nasadenie 23",
+            "summary": "[[person:a]] to skontrolovala a [[person:b]] súhlasila. Používateľ 99 reagoval.",
+            "decisions": ["[[person:b]] súhlasila."], "next_steps": ["[[person:a]] spustí test o 14:00."],
             "open_questions": [], "speakers": [], "references": [1, 2],
         }]))
         archive = {"messages": original, "timezone": "Europe/Bratislava"}
         result = await Summarizer(groq, self.data).summarize(archive, lambda _: None)
         topic = result["topics"][0]
-        self.assertEqual(topic["title"], "Deploy 23")
-        self.assertEqual(topic["summary"], "Ada reviewed it and Lin agreed. A participant chimed in.")
-        self.assertEqual(topic["decisions"], ["Lin agreed."])
-        self.assertEqual(topic["next_steps"], ["Ada will run the test at 14:00."])
-        self.assertEqual([person["display_name"] for person in topic["participants"]], ["Ada", "Lin"])
+        self.assertEqual(result["languages"], ["sk"])
+        self.assertEqual(topic["title"], "Nasadenie 23")
+        self.assertEqual(topic["summary"], "Ada to skontrolovala a Lina súhlasila. Niekto reagoval.")
+        self.assertEqual(topic["decisions"], ["Lina súhlasila."])
+        self.assertEqual(topic["next_steps"], ["Ada spustí test o 14:00."])
+        self.assertEqual([person["display_name"] for person in topic["participants"]], ["Ada", "Lina"])
+        self.assertEqual(topic["references"][1]["author"], "Lina")
+        self.assertEqual(topic["labels"]["participants"], "Účastníci")
+
+    async def test_merge_preserves_separate_original_languages(self):
+        topics = [
+            {"language": language, "title": title, "summary": text, "speakers": ["[[person:a]]"],
+             "references": [index + 1], "decisions": [], "next_steps": [], "open_questions": []}
+            for index, (language, title, text) in enumerate([
+                ("sk", "Nasadenie", "Zmenu nasadíme v piatok."), ("cs", "Nasazení", "Změnu nasadíme v pátek."),
+            ])
+        ]
+        groq = SimpleNamespace(settings={"model": DEFAULTS["model"]}, complete=AsyncMock(return_value=[{
+            "language": "en", "title": "Deploy", "summary": "Deployment on Friday", "inputs": [0, 1],
+        }]))
+        summarizer = Summarizer(groq, self.data)
+        self.assertEqual(await summarizer.merge([{"id": 0}, {"id": 1}], topics), topics)
 
     async def test_discord_traffic_honors_server_hold_across_clients(self):
         route = SimpleNamespace(method="GET", path="/channels/{channel_id}/messages")
@@ -260,15 +282,70 @@ class WorkflowTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(params["enforce_nonce"])
 
     def test_digest_preview_splits_long_topics_with_references(self):
-        digest = {"channel_name": "general", "date": "2026-12-24", "topics": [{
-            "title": "Deployment", "summary": "🍀" * 2900, "references": [message(1)],
+        reference = {**message(1), "author": "Ada"}
+        digest = {"channel_name": "general", "date": "2026-12-24", "timezone": "Europe/Bratislava",
+                  "languages": ["sk"], "topics": [{
+            "language": "sk", "title": "Nasadenie", "summary": "🍀" * 2900, "references": [reference],
             "participants": [{"display_name": "Ada"}], "decisions": ["Go"],
         }]}
         parts = digest_parts(digest)
         self.assertGreater(len(parts), 1)
         self.assertTrue(all(message_size(part) <= 2000 for part in parts))
         self.assertEqual("".join(parts).count("🍀"), 2900)
-        self.assertIn(message(1)["url"], parts[-1])
+        self.assertIn(f"[Ada · 12:50]({reference['url']})", parts[-1])
+        self.assertIn("### Nasadenie · pokračovanie", parts[-1])
+        self.assertIn("**Účastníci**\n- **Ada**", parts[-1])
+
+    def test_digest_keeps_a_topic_together_when_it_fits_a_message(self):
+        topics = [
+            {"title": name, "summary": word * 340, "references": [],
+             "participants": [{"display_name": name}], "decisions": ["Go"]}
+            for name, word in [("First", "four"), ("Second", "five")]
+        ]
+        parts = digest_parts({"channel_name": "general", "date": "2026-12-24", "topics": topics})
+        self.assertEqual(len(parts), 2)
+        self.assertIn("### First", parts[0])
+        self.assertNotIn("### Second", parts[0])
+        self.assertIn("### Second", parts[1])
+        self.assertNotIn("continued", "".join(parts))
+
+    def test_digest_shares_representative_links_without_changing_full_references(self):
+        refs = [{"url": message(index)["url"], "author": "Ada", "created_at": message(index)["created_at"]}
+                for index in range(1, 21)]
+        digest = {"channel_name": "general", "date": "2026-12-24", "languages": ["sk"], "topics": [{
+            "language": "sk", "title": "Nasadenie", "summary": "Nasadíme v piatok.",
+            "references": refs, "participants": [{"display_name": "Ada"}],
+        }]}
+        parts = digest_parts(digest)
+        self.assertEqual(len(parts), 1)
+        self.assertEqual(parts[0].count("](https://discord.com/channels/"), 6)
+        self.assertIn("+14 ďalších v prehľade", parts[0])
+        self.assertIn(refs[0]["url"], parts[0])
+        self.assertIn(refs[-1]["url"], parts[0])
+        self.assertEqual(len(digest["topics"][0]["references"]), 20)
+
+    async def test_activity_png_and_discord_multipart_keep_nonce_and_suppress_embeds(self):
+        summary = {
+            "channel_name": "skúšky", "date": "2026-12-24", "timezone": "Europe/Bratislava", "languages": ["sk"],
+            "stats": {"message_count": 8, "participant_count": 2, "hourly_messages": [8] + [0] * 23},
+            "topics": [{}],
+        }
+        png = activity_card(summary)
+        with Image.open(BytesIO(png)) as image:
+            self.assertEqual(image.format, "PNG")
+            self.assertEqual(image.size, (1000, 510))
+        channel = SimpleNamespace(id=2, guild=SimpleNamespace(id=1), send=AsyncMock())
+        http = SimpleNamespace(send_message=AsyncMock(return_value={"id": "42"}))
+        await post_message(SimpleNamespace(http=http), channel, "Súhrn", "preview1",
+                           suppress_embeds=True, attachment=png, attachment_label="Aktivita podľa hodín")
+        multipart = http.send_message.await_args.kwargs["params"].multipart
+        payload = json.loads(multipart[0]["data"])
+        self.assertTrue(payload["enforce_nonce"])
+        self.assertEqual(payload["nonce"], "preview1")
+        self.assertEqual(payload["flags"] & 4, 4)
+        self.assertEqual(payload["allowed_mentions"]["parse"], [])
+        self.assertEqual(payload["attachments"][0]["description"], "Aktivita podľa hodín")
+        self.assertEqual(multipart[1]["content_type"], "image/png")
 
     async def test_dashboard_saves_configuration_and_rejects_foreign_origin(self):
         app = create_app(Config("", "", data=self.data))

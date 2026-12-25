@@ -3,6 +3,7 @@ import json
 import time
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
+from io import BytesIO
 
 import aiohttp
 import discord
@@ -150,13 +151,24 @@ async def archive_message(channel, message, member_cache):
     }
 
 
-async def post_message(client, channel, text, nonce):
+async def post_message(client, channel, text, nonce, *, suppress_embeds=False, attachment=None, attachment_label=""):
     if not hasattr(channel, "send"):
         raise ProviderError("This Discord channel cannot receive messages.")
     mentions = discord.AllowedMentions.none()
-    with discord.http.handle_message_parameters(content=text, nonce=nonce, allowed_mentions=mentions) as params:
-        params.payload["enforce_nonce"] = True
-        message = await client.http.send_message(channel.id, params=params)
+    flags = discord.MessageFlags(suppress_embeds=suppress_embeds)
+    with BytesIO(attachment or b"") as stream:
+        options = {"file": discord.File(stream, filename="discord-activity.png", description=attachment_label)} if attachment else {}
+        with discord.http.handle_message_parameters(
+            content=text, nonce=nonce, allowed_mentions=mentions, flags=flags, **options
+        ) as params:
+            if params.files:
+                payload = json.loads(params.multipart[0]["data"])
+                payload["enforce_nonce"] = True
+                params.multipart[0]["data"] = json.dumps(payload)
+                params.multipart[1]["content_type"] = "image/png"
+            else:
+                params.payload["enforce_nonce"] = True
+            message = await client.http.send_message(channel.id, params=params)
     return f"https://discord.com/channels/{channel.guild.id}/{channel.id}/{int(message['id'])}"
 
 
