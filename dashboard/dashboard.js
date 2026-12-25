@@ -7,6 +7,7 @@ let displayedRun;
 let loading = false;
 let noticeTimer;
 let chartHours;
+const busyButtons = new WeakSet();
 
 function node(tag, value, className) {
   const element = document.createElement(tag);
@@ -82,7 +83,10 @@ function renderState() {
   $('token-meter').value = usage.tokens;
   $('token-usage').textContent = `${number.format(usage.tokens)} / ${number.format(settings.daily_tokens)}`;
   $('budget-model').textContent = settings.model;
-  $('start-run').disabled = history.some(run => run.status === 'running');
+  const active = history.some(run => run.status === 'running') || state.discord.sending;
+  $('start-run').disabled = active || busyButtons.has($('start-run'));
+  $('resume-run').disabled = active || busyButtons.has($('resume-run'));
+  $('regenerate-run').disabled = active || busyButtons.has($('regenerate-run'));
   $('history-empty').hidden = history.length > 0;
   const rows = history.map(run => {
     const row = node('tr');
@@ -99,6 +103,7 @@ function renderState() {
     return row;
   });
   $('history-rows').replaceChildren(...rows);
+  if (route().page === 'discord') renderOutbox(state);
 }
 
 function statusLabel(status) {
@@ -119,8 +124,9 @@ function renderRun(run) {
   $('run-status').hidden = false;
   $('run-state').textContent = statusLabel(run.status);
   $('run-progress').textContent = run.progress;
+  $('pause-run').hidden = run.status !== 'running';
   $('resume-run').hidden = !['failed', 'partial', 'paused'].includes(run.status);
-  $('resume-run').disabled = state.history.some(item => item.status === 'running');
+  $('regenerate-run').hidden = run.status === 'running' || !channels.some(channel => channel.archive);
   $('messages-total').textContent = counts.length ? number.format(counts.reduce((sum, item) => sum + item.message_count, 0)) : '—';
   $('people-total').textContent = counts.length ? number.format(new Set(counts.flatMap(item => item.participants.map(author => author.id))).size) : '—';
   $('channels-total').textContent = `${completed} / ${channels.length}`;
@@ -132,6 +138,7 @@ function renderRun(run) {
   drawChart();
 
   const previousPanels = new Map(Array.from($('channel-results').querySelectorAll('details'), detail => [detail.dataset.channel, detail.open]));
+  disconnectTopicMaps($('channel-results'));
   $('channel-results').replaceChildren(...channels.map((channel, index) => {
     const open = previous?.id === run.id ? previousPanels.get(channel.id) : index === 0;
     return renderChannel(run, channel, open);
@@ -151,7 +158,12 @@ function renderChannel(run, channel, open) {
   const base = `/api/runs/${run.id}/${channel.id}`;
   const downloads = node('div', undefined, 'downloads');
   if (channel.archive) downloads.append(link('Messages JSON', `${base}/messages.json`));
-  if (channel.summary) downloads.append(link('Summary JSON', `${base}/summary.json`));
+  if (channel.summary) {
+    downloads.append(link('Summary JSON', `${base}/summary.json`));
+    if (run.settings.guild_id === state.settings.guild_id) {
+      downloads.append(link('Share digest', `#discord/${run.id}/${channel.id}`));
+    }
+  }
   if (downloads.childNodes.length) body.append(downloads);
   if (channel.stats?.participants.length) {
     const contributors = channel.stats.participants.map(author => `${author.display_name} (${number.format(author.message_count)})`);
@@ -160,23 +172,8 @@ function renderChannel(run, channel, open) {
     body.append(people);
   }
   if (channel.summary) {
-    const topics = channel.summary.topics;
-    if (!topics.length) body.append(node('p', 'No substantive topics in the collected messages.'));
-    for (const topic of topics) {
-      const article = node('article', undefined, 'topic');
-      article.append(node('h3', topic.title), node('p', topic.summary));
-      article.append(node('div', topic.participants.map(author => author.display_name).join(', '), 'participants'));
-      const refs = node('div', undefined, 'references');
-      for (const [index, reference] of topic.references.entries()) {
-        if (!/^https:\/\/discord\.com\/channels\/\d+\/\d+\/\d+$/.test(reference.url)) continue;
-        const source = link(`[${index + 1}] ${reference.author}`, reference.url);
-        source.target = '_blank';
-        source.rel = 'noopener noreferrer';
-        refs.append(source);
-      }
-      article.append(refs);
-      body.append(article);
-    }
+    if (channel.summary.topics.length) body.append(createTopicMap(channel.summary));
+    else body.append(node('p', 'No substantive topics in the collected messages.'));
   }
   return detail;
 }
@@ -222,8 +219,8 @@ function drawChart() {
 }
 
 function route() {
-  const [page, run] = window.location.hash.slice(1).split('/');
-  return { page: ['overview', 'history', 'settings'].includes(page) ? page : 'overview', run };
+  const [page, run, channel] = window.location.hash.slice(1).split('/');
+  return { page: ['overview', 'history', 'discord', 'settings'].includes(page) ? page : 'overview', run, channel };
 }
 
 function showPage() {
@@ -234,6 +231,7 @@ function showPage() {
     else item.removeAttribute('aria-current');
   }
   $('breadcrumb').textContent = page[0].toUpperCase() + page.slice(1);
+  if (page === 'discord' && state) renderOutbox(state);
   drawChart();
 }
 
@@ -259,6 +257,8 @@ async function refresh() {
 }
 
 async function action(button, handler) {
+  if (busyButtons.has(button)) return;
+  busyButtons.add(button);
   button.disabled = true;
   notice('');
   try {
@@ -266,6 +266,7 @@ async function action(button, handler) {
   } catch (error) {
     notice(error.message, true);
   } finally {
+    busyButtons.delete(button);
     button.disabled = false;
     if (state) renderState();
   }
@@ -287,6 +288,17 @@ $('run-form').addEventListener('submit', event => {
 
 $('resume-run').addEventListener('click', () => action($('resume-run'), async () => {
   await api(`/api/runs/${displayedRun.id}/resume`, 'POST');
+  await refresh();
+}));
+
+$('pause-run').addEventListener('click', () => action($('pause-run'), async () => {
+  await api(`/api/runs/${displayedRun.id}/pause`, 'POST');
+  await refresh();
+}));
+
+$('regenerate-run').addEventListener('click', () => action($('regenerate-run'), async () => {
+  const run = await api(`/api/runs/${displayedRun.id}/regenerate`, 'POST');
+  window.location.hash = `overview/${run.id}`;
   await refresh();
 }));
 
@@ -347,6 +359,7 @@ $('check-credentials').addEventListener('click', () => action($('check-credentia
 
 window.addEventListener('hashchange', () => { showPage(); refresh(); });
 new ResizeObserver(drawChart).observe($('chart-wrap'));
+initOutbox();
 showPage();
 refresh();
 setInterval(refresh, 2000);

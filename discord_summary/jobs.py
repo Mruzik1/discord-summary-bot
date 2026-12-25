@@ -1,4 +1,5 @@
 import asyncio
+import shutil
 from datetime import UTC, datetime
 from uuid import uuid4
 
@@ -11,6 +12,7 @@ from .providers import (
 )
 from .storage import read_json, write_json
 from .summarize import Summarizer, message_stats
+from .traffic import DiscordPause, DiscordTraffic
 
 
 class BusyError(Exception):
@@ -26,6 +28,8 @@ class Jobs:
         self.config = config
         self.data = config.data
         self.active = None
+        self.active_run = None
+        self.traffic = DiscordTraffic(self.data)
 
     def settings(self):
         return {**DEFAULTS, **read_json(self.data / "settings.json", {})}
@@ -51,6 +55,9 @@ class Jobs:
             run = read_json(file)
             history.append({
                 key: run[key] for key in ("id", "date", "status", "started_at", "updated_at", "progress")
+            } | {
+                "guild_id": run["settings"]["guild_id"],
+                "summaries": sum(channel["status"] == "complete" for channel in run["channels"].values()),
             })
         return sorted(history, key=lambda run: run["started_at"], reverse=True)
 
@@ -89,9 +96,45 @@ class Jobs:
             raise ValueError("This run cannot be resumed.")
         return self.launch(run)
 
+    def regenerate(self, source):
+        self.ensure_idle()
+        channels = {}
+        run_id = uuid4().hex
+        for channel_id, channel in source["channels"].items():
+            path = self.channel_file(source["id"], channel_id, "messages")
+            if not channel["archive"] or not path.is_file():
+                continue
+            destination = self.channel_file(run_id, channel_id, "messages")
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(path, destination)
+            channels[channel_id] = {
+                **{key: channel[key] for key in ("id", "name", "stats")},
+                "status": "archived", "archive": True,
+            }
+        if not channels:
+            raise ValueError("This run has no saved message archives to summarize.")
+        return self.launch({
+            "id": run_id, "source_run_id": source["id"], "date": source["date"],
+            "start": source["start"], "end": source["end"], "started_at": timestamp(),
+            "settings": {**source["settings"], "model": self.settings()["model"], "channel_ids": list(channels)},
+            "channels": channels,
+        })
+
+    async def pause(self, run):
+        if not self.active or self.active.done() or run["id"] != self.active_run:
+            raise ValueError("This run is no longer active.")
+        self.active.cancel()
+        await asyncio.gather(self.active, return_exceptions=True)
+        paused = self.get(run["id"])
+        if paused["status"] == "running":
+            paused.update(status="paused", progress="Paused. Resume to continue from saved work.")
+            self.save(paused)
+        return paused
+
     def launch(self, run):
         run.update(status="running", progress="Starting")
         self.save(run)
+        self.active_run = run["id"]
         self.active = asyncio.create_task(self.execute(run))
         return run
 
@@ -122,12 +165,12 @@ class Jobs:
                 run.update(status="partial", progress="Some channels need attention. See their status below.")
             else:
                 run.update(status="failed", progress="See the channel results for details.")
-        except QuotaPause as error:
+        except (QuotaPause, DiscordPause) as error:
             run.update(status="paused", progress=str(error))
         except ProviderError as error:
             run.update(status="failed", progress=str(error))
         except asyncio.CancelledError:
-            run.update(status="paused", progress="Interrupted. Resume to continue from saved work.")
+            run.update(status="paused", progress="Paused. Resume to continue from saved work.")
             raise
         except Exception as error:
             run.update(status="failed", progress=f"Unexpected run failure ({type(error).__name__}).")
@@ -153,12 +196,13 @@ class Jobs:
         guild_id = run["settings"]["guild_id"]
         members = {}
         self.progress(run, "Connecting to Discord")
-        async with discord_session(self.config.discord_token) as client:
+        async with discord_session(self.config.discord_token, self.traffic) as client:
             for entry in pending:
                 try:
                     self.progress(run, f"Collecting #{entry['name'] or entry['id']}")
                     channel = await fetch_channel(client, guild_id, entry["id"])
                     entry["name"] = channel.name
+                    checkpoint = self.directory(run["id"]) / entry["id"] / "collection"
                     archive = {
                         "schema_version": 1,
                         "guild_id": guild_id,
@@ -168,10 +212,13 @@ class Jobs:
                         "timezone": run["settings"]["timezone"],
                         "start": run["start"],
                         "end": run["end"],
-                        "messages": await collect_messages(channel, start, end, members),
+                        "messages": await collect_messages(channel, start, end, members, checkpoint),
                     }
                     write_json(self.channel_file(run["id"], entry["id"], "messages"), archive)
                     self.mark_archived(run, entry, archive)
+                    shutil.rmtree(checkpoint, ignore_errors=True)
+                except DiscordPause:
+                    raise
                 except (ProviderError, discord.HTTPException, discord.InvalidData) as error:
                     message = str(error) if isinstance(error, ProviderError) else (
                         f"Discord returned HTTP {error.status}." if isinstance(error, discord.HTTPException)

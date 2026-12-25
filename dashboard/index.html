@@ -5,6 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Discord Digest</title>
   <link rel="stylesheet" href="/dashboard.css">
+  <script defer src="/topic-map.js"></script>
+  <script defer src="/outbox.js"></script>
   <script defer src="/dashboard.js"></script>
 </head>
 <body>
@@ -13,6 +15,7 @@
     <nav aria-label="Dashboard">
       <a href="#overview" data-page="overview"><span aria-hidden="true">◫</span>Overview</a>
       <a href="#history" data-page="history"><span aria-hidden="true">◷</span>History</a>
+      <a href="#discord" data-page="discord"><span aria-hidden="true">↗</span>Discord</a>
       <a href="#settings" data-page="settings"><span aria-hidden="true">⚙</span>Settings</a>
     </nav>
     <div class="local"><span aria-hidden="true"></span> Local workspace</div>
@@ -35,7 +38,11 @@
       </div>
       <div id="run-status" class="run-status" role="status" hidden>
         <div><strong id="run-state"></strong><p id="run-progress"></p></div>
-        <button id="resume-run" class="secondary" type="button" hidden>Resume run</button>
+        <div class="run-controls">
+          <button id="pause-run" class="secondary" type="button" hidden>Pause</button>
+          <button id="resume-run" class="secondary" type="button" hidden>Resume run</button>
+          <button id="regenerate-run" class="secondary" type="button" hidden>Regenerate from archive</button>
+        </div>
       </div>
       <div class="metrics">
         <article class="card metric"><span class="metric-icon" aria-hidden="true">≡</span><h2>Messages</h2><strong id="messages-total">—</strong></article>
@@ -69,6 +76,61 @@
           <tbody id="history-rows"></tbody>
         </table>
         <p id="history-empty" class="empty">Run a digest to start your history.</p>
+      </div>
+    </section>
+
+    <section id="discord" class="page" hidden>
+      <div class="page-heading"><div><h1>Discord activity</h1><p>Send a message or share a saved digest in a configured channel.</p></div></div>
+      <div class="dispatch-layout">
+        <section class="card form-panel">
+          <h2>Compose</h2>
+          <form id="compose-form">
+            <label for="destination">Destination channel</label>
+            <select id="destination" required></select>
+            <label for="compose-kind">Content</label>
+            <select id="compose-kind">
+              <option value="message">Message</option>
+              <option value="digest">Saved digest</option>
+            </select>
+            <div id="message-fields">
+              <label for="message-text">Message</label>
+              <textarea id="message-text" rows="6" maxlength="2000" placeholder="Write a message…"></textarea>
+            </div>
+            <div id="digest-fields" hidden>
+              <label for="digest-run">Digest run</label>
+              <select id="digest-run"></select>
+              <label for="digest-channel">Digest channel</label>
+              <select id="digest-channel"></select>
+            </div>
+            <div class="form-actions"><button type="submit" class="secondary" id="preview-message">Preview message</button></div>
+          </form>
+
+          <div class="message-preview" id="message-preview" hidden>
+            <div class="card-title"><h3 id="preview-title">Message preview</h3><span id="preview-size"></span></div>
+            <div id="preview-part-row" hidden>
+              <label for="preview-part">Part to review and send</label>
+              <select id="preview-part"></select>
+            </div>
+            <pre id="preview-content"></pre>
+            <div class="form-actions">
+              <button type="button" class="primary" id="send-message">Send this message</button>
+              <span id="send-receipt" role="status"></span>
+            </div>
+          </div>
+        </section>
+        <section class="card form-panel">
+          <div class="card-title"><h2>Account activity</h2><span>Today · UTC</span></div>
+          <dl class="traffic-stats">
+            <div><dt>Discord reads</dt><dd id="discord-reads">—</dd></div>
+            <div><dt>History pages</dt><dd id="discord-pages">—</dd></div>
+            <div><dt>Messages sent</dt><dd id="discord-sent">—</dd></div>
+            <div><dt>Send attempts</dt><dd id="discord-attempts">—</dd></div>
+          </dl>
+          <p class="hint" id="discord-pace"></p>
+          <p id="discord-hold" class="dispatch-hold" role="status" hidden></p>
+          <div class="section-heading"><h2>Recent sends</h2></div>
+          <div id="send-activity"></div>
+        </section>
       </div>
     </section>
 

@@ -20,9 +20,16 @@ Open [127.0.0.1:4317](http://127.0.0.1:4317). In **Settings**, enter the server 
 
 - **Run digest** defaults to today in the configured time zone. You can pick an earlier date. A run for today ends at the instant you start it. Run again for a later snapshot.
 - Discord history is paginated across the entire selected window. Each archive is saved before summarization and includes text, author information, attachment metadata, and source URLs. Attached files are kept as metadata and links.
-- Long conversations are split into bounded chunks. Groq extracts grounded topics from each chunk and combines related topics in bounded passes. The app resolves source links and participant names from archived Discord messages.
+- Long conversations are split into bounded chunks. Groq extracts topics, decisions, next steps, and open questions, then combines duplicate topics in bounded passes. The app resolves participants' display names and source links from the archived messages.
+- Open a channel summary to explore its topic map. Select a topic to see its participants and sources, or select a participant to filter the map. Related topics are linked by shared participants or source messages and replies.
 - The default model is `openai/gpt-oss-20b`. The app tracks its own usage across runs, reserves space for the next chunk against the daily budget, and uses Groq's retry delay on short rate limits. The budget counts requests and tokens used by this dashboard. Groq also applies its own account-wide limits.
-- Use **Resume run** after a rate limit clears or a credential or permission is fixed. The app uses the original time window and reuses saved archives and completed chunks. The dashboard applies the current request and token budgets when you resume.
+- Use **Pause** to stop a run. **Resume run** keeps the original time window and uses saved Discord pages, archives, and completed Groq chunks. **Regenerate from archive** creates a fresh digest from the saved messages without contacting Discord. It preserves the original digest in history.
+
+## Discord activity and sending
+
+The **Discord** tab shows daily reads, history pages, sends, and recent sending outcomes. Discord requests from the dashboard run one at a time with a minimum 2.5-second gap. Collection saves completed pages and can pause on rate limits or an account-verification prompt.
+
+Select one of your configured channels, compose a message or choose a saved digest, and click **Preview message**. Review the content and the destination, then click **Send this message**. A long digest is split into previewable parts, each with a separate send action. Sends suppress mention notifications and are limited to one attempt every 30 seconds and 20 attempts per UTC day. If an outcome is unconfirmed, check Discord before sending again.
 
 ## Local data
 
@@ -31,6 +38,7 @@ Open [127.0.0.1:4317](http://127.0.0.1:4317). In **Settings**, enter the server 
 - `data/runs/<run-id>/<channel-id>/messages.json` holds the channel archive.
 - `data/runs/<run-id>/<channel-id>/summary.json` holds the digest with statistics, participants, and references.
 - `data/cache/` and `data/usage/` hold resumable Groq results and usage records.
+- `data/discord/` holds local request counts, cooldowns, and send receipts.
 
 The dashboard binds to loopback. Summarization sends selected message text and textual attachment metadata to Groq. The project keeps `.env` and the entire `data/` directory out of version control.
 

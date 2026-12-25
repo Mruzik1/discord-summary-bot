@@ -11,10 +11,12 @@ import discord
 from aiohttp.test_utils import TestClient, TestServer
 
 from discord_summary.config import Config, DEFAULTS, day_window
-from discord_summary.jobs import Jobs
-from discord_summary.providers import QuotaPause, collect_messages, list_channels
+from discord_summary.jobs import BusyError, Jobs
+from discord_summary.outbox import Outbox, digest_parts, message_size
+from discord_summary.providers import QuotaPause, collect_messages, list_channels, post_message
 from discord_summary.server import create_app
 from discord_summary.summarize import CHUNK_BYTES, EXTRACT, Summarizer, batch_rows, compact, transcript
+from discord_summary.traffic import DiscordPause, DiscordTraffic
 
 GUILD = "119000000000000001"
 CHANNEL = "119000000000000002"
@@ -63,7 +65,7 @@ class WorkflowTest(unittest.IsolatedAsyncioTestCase):
         client = SimpleNamespace(fetch_guild=AsyncMock(return_value=guild), http=http)
 
         @asynccontextmanager
-        async def login(_):
+        async def login(*args):
             yield client
 
         with patch("discord_summary.providers.discord_session", login):
@@ -74,10 +76,12 @@ class WorkflowTest(unittest.IsolatedAsyncioTestCase):
             "channels": [{"id": "3", "name": "alpha"}, {"id": "1", "name": "zeta"}],
         })
 
-    async def test_history_has_no_message_limit_and_preserves_cutoff_and_nickname(self):
+    async def test_history_resumes_at_page_boundary_and_preserves_cutoff_and_nickname(self):
         start = datetime(2026, 12, 24, 0, tzinfo=UTC)
         end = start + timedelta(days=1)
         lookup_count = 0
+        requests = []
+        block_second_page = True
 
         async def member_lookup(author_id):
             nonlocal lookup_count
@@ -85,13 +89,16 @@ class WorkflowTest(unittest.IsolatedAsyncioTestCase):
             return SimpleNamespace(nick="Ada", display_name="Ada")
 
         async def history(*, limit, before, oldest_first):
-            self.assertIsNone(limit)
+            self.assertEqual(limit, 100)
             self.assertFalse(oldest_first)
-            self.assertGreater(before.id, discord.utils.time_snowflake(end))
-            for index in range(132, -2, -1):
+            requests.append(before.id)
+            if len(requests) == 2 and block_second_page:
+                raise DiscordPause("Paused")
+            indexes = [index for index in range(132, -2, -1) if int(GUILD) + index < before.id]
+            for index in indexes[:limit]:
                 created_at = end if index == 132 else start + timedelta(minutes=index)
                 yield SimpleNamespace(
-                    id=index, created_at=created_at, edited_at=None, content="text",
+                    id=int(GUILD) + index, created_at=created_at, edited_at=None, content="text",
                     author=SimpleNamespace(id=12, name="ada-l", display_name="Ada L.", bot=False),
                     webhook_id=None, type=SimpleNamespace(name="default"), is_system=lambda: False,
                     reference=None, jump_url="https://discord.com/channels/1/2/3",
@@ -99,9 +106,15 @@ class WorkflowTest(unittest.IsolatedAsyncioTestCase):
                 )
 
         channel = SimpleNamespace(history=history, guild=SimpleNamespace(fetch_member=member_lookup))
-        result = await collect_messages(channel, start, end, {})
+        members = {}
+        checkpoint = self.data / "collection"
+        with self.assertRaises(DiscordPause):
+            await collect_messages(channel, start, end, members, checkpoint)
+        block_second_page = False
+        result = await collect_messages(channel, start, end, members, checkpoint)
+        self.assertEqual(requests[1], requests[2])
         self.assertEqual(len(result), 132)
-        self.assertEqual(result[0]["id"], "0")
+        self.assertEqual(result[0]["id"], GUILD)
         self.assertEqual(result[-1]["author"]["nickname"], "Ada")
         self.assertEqual(lookup_count, 1)
 
@@ -140,7 +153,7 @@ class WorkflowTest(unittest.IsolatedAsyncioTestCase):
         jobs.save_settings(settings())
 
         @asynccontextmanager
-        async def login(_):
+        async def login(*args):
             yield object()
 
         async def channel(*args):
@@ -169,6 +182,93 @@ class WorkflowTest(unittest.IsolatedAsyncioTestCase):
         result = jobs.detail(jobs.get(run["id"]))
         self.assertEqual(result["status"], "complete")
         self.assertEqual(result["channels"][CHANNEL]["summary"]["stats"]["message_count"], 1)
+        with patch("discord_summary.jobs.discord_session", side_effect=AssertionError("Fetched twice")):
+            regenerated = jobs.regenerate(result)
+            await jobs.active
+        self.assertEqual(jobs.get(regenerated["id"])["source_run_id"], run["id"])
+        self.assertEqual(jobs.get(regenerated["id"])["status"], "complete")
+
+    async def test_participant_labels_resolve_to_one_name_across_all_fields(self):
+        original = [message(1), message(2)]
+        original[1]["author"] = {"id": CHANNEL, "display_name": "Lin", "nickname": "Lin"}
+        groq = SimpleNamespace(settings={"model": DEFAULTS["model"]}, complete=AsyncMock(return_value=[{
+            "title": "Deploy 23", "summary": "[[P1]] reviewed it and user #2 agreed. Speaker 99 chimed in.",
+            "decisions": ["Participant 2 agreed."], "next_steps": ["[[P1]] will run the test at 14:00."],
+            "open_questions": [], "speakers": [], "references": [1, 2],
+        }]))
+        archive = {"messages": original, "timezone": "Europe/Bratislava"}
+        result = await Summarizer(groq, self.data).summarize(archive, lambda _: None)
+        topic = result["topics"][0]
+        self.assertEqual(topic["title"], "Deploy 23")
+        self.assertEqual(topic["summary"], "Ada reviewed it and Lin agreed. A participant chimed in.")
+        self.assertEqual(topic["decisions"], ["Lin agreed."])
+        self.assertEqual(topic["next_steps"], ["Ada will run the test at 14:00."])
+        self.assertEqual([person["display_name"] for person in topic["participants"]], ["Ada", "Lin"])
+
+    async def test_discord_traffic_honors_server_hold_across_clients(self):
+        route = SimpleNamespace(method="GET", path="/channels/{channel_id}/messages")
+        request = AsyncMock(side_effect=[[], discord.RateLimited(45)])
+        traffic = DiscordTraffic(self.data, interval=0)
+        paced = traffic.wrap(request)
+        await paced(route)
+        with self.assertRaises(DiscordPause):
+            await paced(route)
+        other_client = DiscordTraffic(self.data, interval=0)
+        with self.assertRaises(DiscordPause):
+            await other_client.wrap(request)(route)
+        self.assertEqual(request.await_count, 2)
+        self.assertEqual(other_client.snapshot()["history_pages"], 1)
+        self.assertEqual(other_client.snapshot()["errors"], 1)
+
+    async def test_outbox_requires_preview_and_does_not_repeat_a_send(self):
+        jobs = Jobs(Config("test", "test", data=self.data))
+        jobs.save_settings(settings())
+        outbox = Outbox(jobs)
+        with self.assertRaises(ValueError):
+            await outbox.send({"id": "arbitrary", "part": 0})
+        with self.assertRaises(ValueError):
+            outbox.preview({"kind": "message", "destination": GUILD, "text": "Hi"})
+
+        payload = {"kind": "message", "destination": CHANNEL, "text": "Hi"}
+        preview = outbox.preview(payload)
+        self.assertFalse(outbox.data.exists())
+
+        @asynccontextmanager
+        async def login(*args):
+            yield object()
+
+        with patch("discord_summary.outbox.discord_session", login), \
+                patch("discord_summary.outbox.fetch_channel", return_value=SimpleNamespace(name="general")), \
+                patch("discord_summary.outbox.post_message", return_value=message(1)["url"]) as sent:
+            command = {"id": preview["id"], "part": 0}
+            receipt = await outbox.send(command)
+            self.assertEqual(receipt["status"], "sent")
+            self.assertEqual(await outbox.send(command), receipt)
+            second = outbox.preview(payload)
+            with self.assertRaises(BusyError):
+                await outbox.send({"id": second["id"], "part": 0})
+            sent.assert_awaited_once()
+
+    async def test_post_disables_mentions_and_enforces_nonce(self):
+        http = SimpleNamespace(send_message=AsyncMock(return_value={"id": "42"}))
+        channel = SimpleNamespace(id=2, guild=SimpleNamespace(id=1), send=AsyncMock())
+        url = await post_message(SimpleNamespace(http=http), channel, "@everyone Hi", "preview1")
+        params = http.send_message.await_args.kwargs["params"].payload
+        self.assertEqual(url, "https://discord.com/channels/1/2/42")
+        self.assertEqual(params["allowed_mentions"]["parse"], [])
+        self.assertEqual(params["nonce"], "preview1")
+        self.assertTrue(params["enforce_nonce"])
+
+    def test_digest_preview_splits_long_topics_with_references(self):
+        digest = {"channel_name": "general", "date": "2026-12-24", "topics": [{
+            "title": "Deployment", "summary": "🍀" * 2900, "references": [message(1)],
+            "participants": [{"display_name": "Ada"}], "decisions": ["Go"],
+        }]}
+        parts = digest_parts(digest)
+        self.assertGreater(len(parts), 1)
+        self.assertTrue(all(message_size(part) <= 2000 for part in parts))
+        self.assertEqual("".join(parts).count("🍀"), 2900)
+        self.assertIn(message(1)["url"], parts[-1])
 
     async def test_dashboard_saves_configuration_and_rejects_foreign_origin(self):
         app = create_app(Config("", "", data=self.data))

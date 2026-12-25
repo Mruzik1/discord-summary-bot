@@ -9,13 +9,10 @@ import discord
 
 from .config import DEFAULT_MODEL
 from .storage import read_json, write_json
+from .traffic import ProviderError
 
 GROQ_URL = "https://api.groq.com/openai/v1"
 MAX_COMPLETION_TOKENS = 2200
-
-
-class ProviderError(Exception):
-    pass
 
 
 class QuotaPause(ProviderError):
@@ -27,12 +24,14 @@ class IncompleteResponse(ProviderError):
 
 
 @asynccontextmanager
-async def discord_session(token):
+async def discord_session(token, traffic=None):
     if not token:
         raise ProviderError("DISCORD_TOKEN is missing from .env.")
     try:
-        async with discord.Client() as client:
-            await asyncio.wait_for(client.login(token), timeout=35)
+        async with discord.Client(max_ratelimit_timeout=30) as client:
+            if traffic is not None:
+                client.http.request = traffic.wrap(client.http.request)
+            await asyncio.wait_for(client.login(token), timeout=60)
             yield client
     except discord.LoginFailure:
         raise ProviderError("Discord rejected DISCORD_TOKEN. Update .env and restart.") from None
@@ -54,8 +53,8 @@ CHANNEL_TYPES = {
 CHANNEL_TYPE_IDS = {kind.value for kind in CHANNEL_TYPES}
 
 
-async def list_channels(token, guild_id):
-    async with discord_session(token) as client:
+async def list_channels(token, guild_id, traffic=None):
+    async with discord_session(token, traffic) as client:
         guild = await client.fetch_guild(int(guild_id), with_counts=False)
         # The library's bulk converter raises if Discord returns any unrecognized channel type.
         channels = await client.http.get_all_guild_channels(guild.id)
@@ -97,35 +96,68 @@ async def author_details(channel, message, cache):
     }
 
 
-async def collect_messages(channel, start, end, member_cache):
+async def collect_messages(channel, start, end, member_cache, checkpoint=None):
     messages = []
-    seen = set()
     before = discord.Object(discord.utils.time_snowflake(end + timedelta(milliseconds=1)))
-    async for message in channel.history(limit=None, before=before, oldest_first=False):
-        if message.created_at < start:
+    pages = sorted(checkpoint.glob("*.json")) if checkpoint else []
+    for path in pages:
+        page = read_json(path)
+        messages.extend(page["messages"])
+        if page["done"]:
+            return list(reversed(messages))
+        before = discord.Object(page["before"])
+    page_number = len(pages)
+    while True:
+        batch = [message async for message in channel.history(limit=100, before=before, oldest_first=False)]
+        if any(message.id >= before.id for message in batch):
+            raise ProviderError("Discord returned an unexpected history cursor. Collection stopped.")
+        page_messages = [
+            await archive_message(channel, message, member_cache)
+            for message in batch if start <= message.created_at < end
+        ]
+        cursor = min((message.id for message in batch), default=before.id)
+        done = len(batch) < 100 or any(message.created_at < start for message in batch)
+        if checkpoint:
+            write_json(checkpoint / f"{page_number:08}.json", {
+                "before": cursor, "done": done, "messages": page_messages,
+            })
+        messages.extend(page_messages)
+        if done:
             break
-        if message.created_at >= end or message.id in seen:
-            continue
-        seen.add(message.id)
-        reference = message.reference
-        messages.append({
-            "id": str(message.id),
-            "author": await author_details(channel, message, member_cache),
-            "created_at": message.created_at.isoformat(),
-            "edited_at": message.edited_at.isoformat() if message.edited_at else None,
-            "content": message.content,
-            "type": message.type.name,
-            "system_content": message.system_content if message.is_system() else None,
-            "url": message.jump_url,
-            "reply_to": {
-                "message_id": str(reference.message_id) if reference.message_id else None,
-                "channel_id": str(reference.channel_id),
-            } if reference else None,
-            "attachments": [attachment.to_dict() for attachment in message.attachments],
-            "embeds": [embed.to_dict() for embed in message.embeds],
-            "stickers": [{"id": str(sticker.id), "name": sticker.name} for sticker in message.stickers],
-        })
+        before = discord.Object(cursor)
+        page_number += 1
     return list(reversed(messages))
+
+
+async def archive_message(channel, message, member_cache):
+    reference = message.reference
+    return {
+        "id": str(message.id),
+        "author": await author_details(channel, message, member_cache),
+        "created_at": message.created_at.isoformat(),
+        "edited_at": message.edited_at.isoformat() if message.edited_at else None,
+        "content": message.content,
+        "type": message.type.name,
+        "system_content": message.system_content if message.is_system() else None,
+        "url": message.jump_url,
+        "reply_to": {
+            "message_id": str(reference.message_id) if reference.message_id else None,
+            "channel_id": str(reference.channel_id),
+        } if reference else None,
+        "attachments": [attachment.to_dict() for attachment in message.attachments],
+        "embeds": [embed.to_dict() for embed in message.embeds],
+        "stickers": [{"id": str(sticker.id), "name": sticker.name} for sticker in message.stickers],
+    }
+
+
+async def post_message(client, channel, text, nonce):
+    if not hasattr(channel, "send"):
+        raise ProviderError("This Discord channel cannot receive messages.")
+    mentions = discord.AllowedMentions.none()
+    with discord.http.handle_message_parameters(content=text, nonce=nonce, allowed_mentions=mentions) as params:
+        params.payload["enforce_nonce"] = True
+        message = await client.http.send_message(channel.id, params=params)
+    return f"https://discord.com/channels/{channel.guild.id}/{channel.id}/{int(message['id'])}"
 
 
 def usage_today(data, now=None):
@@ -216,10 +248,10 @@ async def groq_request(http, token, model, prompt, payload, check=False):
         raise ProviderError("Groq could not be reached or sent an invalid response.") from None
 
 
-async def check_credentials(config, model=DEFAULT_MODEL, completion=False):
+async def check_credentials(config, model=DEFAULT_MODEL, completion=False, traffic=None):
     async def check_discord():
         try:
-            async with discord_session(config.discord_token):
+            async with discord_session(config.discord_token, traffic):
                 return {"ok": True, "message": "Authenticated with discord.py-self."}
         except ProviderError as error:
             return {"ok": False, "message": str(error)}
