@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Discord Digest</title>
+  <link rel="stylesheet" href="/dashboard.css">
+  <script defer src="/dashboard.js"></script>
+</head>
+<body>
+  <aside class="sidebar">
+    <a class="brand" href="#overview"><span class="brand-mark" aria-hidden="true">≋</span> Discord Digest</a>
+    <nav aria-label="Dashboard">
+      <a href="#overview" data-page="overview"><span aria-hidden="true">◫</span>Overview</a>
+      <a href="#history" data-page="history"><span aria-hidden="true">◷</span>History</a>
+      <a href="#settings" data-page="settings"><span aria-hidden="true">⚙</span>Settings</a>
+    </nav>
+    <div class="local"><span aria-hidden="true"></span> Local workspace</div>
+  </aside>
+  <main>
+    <header class="topbar">
+      <span id="breadcrumb">Overview</span>
+      <span id="today-label"></span>
+    </header>
+    <p id="notice" class="notice" role="status" hidden></p>
+
+    <section id="overview" class="page">
+      <div class="page-heading">
+        <div><h1>Daily digest</h1><p id="run-date-label">Channel activity and summaries</p></div>
+        <form id="run-form" class="run-controls">
+          <label class="sr-only" for="run-date">Digest date</label>
+          <input type="date" id="run-date">
+          <button class="primary" type="submit" id="start-run">Run digest <span aria-hidden="true">↗</span></button>
+        </form>
+      </div>
+      <div id="run-status" class="run-status" role="status" hidden>
+        <div><strong id="run-state"></strong><p id="run-progress"></p></div>
+        <button id="resume-run" class="secondary" type="button" hidden>Resume run</button>
+      </div>
+      <div class="metrics">
+        <article class="card metric"><span class="metric-icon" aria-hidden="true">≡</span><h2>Messages</h2><strong id="messages-total">—</strong></article>
+        <article class="card metric"><span class="metric-icon" aria-hidden="true">◎</span><h2>Participants</h2><strong id="people-total">—</strong></article>
+        <article class="card metric"><span class="metric-icon" aria-hidden="true">#</span><h2>Channels summarized</h2><strong id="channels-total">—</strong></article>
+      </div>
+      <div class="insights">
+        <section class="card activity">
+          <div class="card-title"><h2>Message activity</h2><span id="activity-zone"></span></div>
+          <div id="chart-wrap" hidden><canvas id="activity-chart" role="img"></canvas></div>
+          <p id="activity-empty" class="empty-chart">Message activity will appear after a collection.</p>
+        </section>
+        <section class="card budget">
+          <div class="card-title"><h2>Groq usage</h2><span>Today · UTC</span></div>
+          <div class="budget-row"><div><label for="request-meter">Requests</label><strong id="request-usage">—</strong></div><progress id="request-meter" value="0" max="1"></progress></div>
+          <div class="budget-row"><div><label for="token-meter">Tokens</label><strong id="token-usage">—</strong></div><progress id="token-meter" value="0" max="1"></progress></div>
+          <span id="budget-model" class="model"></span>
+        </section>
+      </div>
+      <div class="section-heading"><h2>Channel summaries</h2><span id="channel-count"></span></div>
+      <div id="channel-results">
+        <div class="card empty"><strong>No digest yet</strong><p>Choose your server and channels to get started.</p><a class="secondary" href="#settings">Open settings</a></div>
+      </div>
+    </section>
+
+    <section id="history" class="page" hidden>
+      <div class="page-heading"><div><h1>Run history</h1><p>Open a run to see its messages, participants, and topics.</p></div></div>
+      <div class="card table-card">
+        <table>
+          <thead><tr><th scope="col">Digest date</th><th scope="col">Started</th><th scope="col">Status</th><th scope="col"><span class="sr-only">Open</span></th></tr></thead>
+          <tbody id="history-rows"></tbody>
+        </table>
+        <p id="history-empty" class="empty">Run a digest to start your history.</p>
+      </div>
+    </section>
+
+    <section id="settings" class="page" hidden>
+      <div class="page-heading"><div><h1>Settings</h1><p>Choose what the digest collects and set a daily Groq budget.</p></div></div>
+      <form id="settings-form">
+        <div class="settings-grid">
+          <section class="card form-panel">
+            <h2>Discord</h2>
+            <label for="guild-id">Server ID</label>
+            <div class="input-group">
+              <input id="guild-id" required pattern="[1-9][0-9]{16,19}" inputmode="numeric" placeholder="Server snowflake ID">
+              <button type="button" id="discover" class="secondary">Find channels</button>
+            </div>
+            <label for="channel-ids">Channel IDs</label>
+            <textarea id="channel-ids" rows="4" required placeholder="One channel or thread ID per line"></textarea>
+            <p class="hint">Discord Developer Mode gives you a Copy ID option.</p>
+            <div id="discovered" class="channel-picker" hidden></div>
+            <label for="timezone">Digest time zone</label>
+            <input id="timezone" required placeholder="Europe/Bratislava">
+          </section>
+          <section class="card form-panel">
+            <h2>Groq</h2>
+            <label for="model">Model ID</label>
+            <input id="model" required>
+            <label for="daily-requests">Daily request budget</label>
+            <input id="daily-requests" type="number" min="1" step="1" required>
+            <label for="daily-tokens">Daily token budget</label>
+            <input id="daily-tokens" type="number" min="1" step="1" required>
+            <p class="hint">These budgets reset at midnight UTC.</p>
+          </section>
+        </div>
+        <div class="form-actions"><button class="primary" type="submit">Save settings</button></div>
+      </form>
+      <section class="card form-panel credentials">
+        <div class="card-title"><div><h2>Credentials</h2><p>Tokens are loaded from your local <code>.env</code>.</p></div>
+          <button type="button" id="check-credentials" class="secondary">Test credentials</button>
+        </div>
+        <div id="credential-results" role="status"></div>
+      </section>
+    </section>
+  </main>
+</body>
+</html>

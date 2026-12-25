@@ -1,0 +1,12 @@
+[project]
+name = "discord-summary-bot"
+version = "1.0.0"
+description = "Local dashboard for daily, source-linked Discord digests"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "aiohttp>=3.13,<4",
+    "discord.py-self==2.1.0",
+    "python-dotenv>=1.1,<2",
+    "tzdata>=2025.2",
+]
